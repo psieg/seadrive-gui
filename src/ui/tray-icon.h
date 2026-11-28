@@ -98,6 +98,9 @@ private slots:
     // only used on windows
     void onMessageClicked();
 
+    // only used on linux
+    void onNotificationClosed(uint id, uint reason);
+
 private:
     Q_DISABLE_COPY(SeafileTrayIcon)
 
@@ -158,6 +161,22 @@ private:
     // displayed at least several seconds.
     QQueue<TrayMessage> pending_messages_;
     qint64 next_message_msec_;
+
+    static bool isWarningIcon(MessageIcon icon);
+    static bool isMessageSupersededBy(const TrayMessage& queued,
+                                      const TrayMessage& incoming);
+#if defined(Q_OS_LINUX)
+    struct LinuxNotificationSlot {
+        quint32 id = 0;
+        qint64 last_shown_msec = 0;
+    };
+    void sendLinuxNotification(const TrayMessage& msg);
+    bool hasPendingMessageWithSeverity(bool is_warning) const;
+
+    LinuxNotificationSlot info_notification_;
+    LinuxNotificationSlot warning_notification_;
+    bool notify_in_flight_;
+#endif
 
     LoginDialog *login_dlg_;
 

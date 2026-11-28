@@ -46,6 +46,8 @@ extern void qt_mac_set_dock_menu(QMenu *menu);
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #endif
 
 namespace {
@@ -53,6 +55,10 @@ namespace {
 const int kRefreshInterval = 1000;
 const int kRotateTrayIconIntervalMilli = 250;
 const int kMessageDisplayTimeMSecs = 5000;
+const int kMaxPendingMessages = 20;
+#if defined(Q_OS_LINUX)
+const qint64 kNotificationReuseWindowMSecs = 30000;
+#endif
 #if defined (Q_OS_WIN32)
 const char* const kPreconfigureUseKerberosLogin = "PreconfigureUseKerberosLogin";
 #endif
@@ -73,6 +79,10 @@ SeafileTrayIcon::SeafileTrayIcon(QObject *parent)
       enc_repo_dialog_(nullptr),
       search_dialog_(nullptr),
       enable_login_action_(true)
+#if defined(Q_OS_LINUX)
+      ,
+      notify_in_flight_(false)
+#endif
 {
     setState(STATE_DAEMON_DOWN);
     rotate_timer_ = new QTimer(this);
@@ -81,9 +91,7 @@ SeafileTrayIcon::SeafileTrayIcon(QObject *parent)
     refresh_timer_ = new QTimer(this);
     connect(refresh_timer_, SIGNAL(timeout()), this, SLOT(refreshTrayIcon()));
     connect(refresh_timer_, SIGNAL(timeout()), this, SLOT(refreshTrayIconToolTip()));
-#if !defined(Q_OS_LINUX)
     connect(refresh_timer_, SIGNAL(timeout()), this, SLOT(checkTrayIconMessageQueue()));
-#endif
 
     createActions();
     createContextMenu();
@@ -91,7 +99,15 @@ SeafileTrayIcon::SeafileTrayIcon(QObject *parent)
     connect(this, SIGNAL(activated(QSystemTrayIcon::ActivationReason)),
             this, SLOT(onActivated(QSystemTrayIcon::ActivationReason)));
 
-#if !defined(Q_OS_LINUX)
+#if defined(Q_OS_LINUX)
+    QDBusConnection::sessionBus().connect(
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "NotificationClosed",
+        this,
+        SLOT(onNotificationClosed(uint, uint)));
+#else
     connect(this, SIGNAL(messageClicked()),
             this, SLOT(onMessageClicked()));
 #endif
@@ -322,6 +338,30 @@ void SeafileTrayIcon::rotate(bool start)
     }
 }
 
+bool SeafileTrayIcon::isWarningIcon(MessageIcon icon)
+{
+    return icon == QSystemTrayIcon::Warning || icon == QSystemTrayIcon::Critical;
+}
+
+bool SeafileTrayIcon::isMessageSupersededBy(const TrayMessage &queued,
+                                            const TrayMessage &incoming)
+{
+    if (isWarningIcon(queued.icon) != isWarningIcon(incoming.icon)) {
+        return false;
+    }
+    if (queued.title == incoming.title && queued.message == incoming.message) {
+        return true;
+    }
+    if (!incoming.repo_id.isEmpty() && queued.repo_id == incoming.repo_id) {
+        return true;
+    }
+    if (incoming.repo_id.isEmpty() && queued.repo_id.isEmpty() &&
+        queued.title == incoming.title) {
+        return true;
+    }
+    return false;
+}
+
 void SeafileTrayIcon::showWarningMessage(const QString &title,
                                          const QString &message)
 {
@@ -335,20 +375,6 @@ void SeafileTrayIcon::showMessage(const QString &title,
                                   const QString &previous_commit_id,
                                   MessageIcon icon)
 {
-#if defined(Q_OS_LINUX)
-    repo_id_ = repo_id;
-    Q_UNUSED(icon);
-    QVariantMap hints;
-    QString brand = getBrand();
-    QString icon_name = "seadrive";
-    hints["resident"] = QVariant(true);
-    hints["desktop-entry"] = QVariant("seadrive");
-    QList<QVariant> args = QList<QVariant>() << brand << quint32(0) << icon_name
-                                             << title << message << QStringList () << hints << qint32(-1);
-    QDBusMessage method = QDBusMessage::createMethodCall("org.freedesktop.Notifications","/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify");
-    method.setArguments(args);
-    QDBusConnection::sessionBus().asyncCall(method);
-#else
     TrayMessage msg;
     msg.title = title;
     msg.message = message;
@@ -356,7 +382,114 @@ void SeafileTrayIcon::showMessage(const QString &title,
     msg.repo_id = repo_id;
     msg.commit_id = commit_id;
     msg.previous_commit_id = previous_commit_id;
+
+    for (int i = pending_messages_.size() - 1; i >= 0; --i) {
+        if (isMessageSupersededBy(pending_messages_.at(i), msg)) {
+            pending_messages_.removeAt(i);
+        }
+    }
+
+    if (pending_messages_.size() >= kMaxPendingMessages) {
+        bool incoming_warning = isWarningIcon(msg.icon);
+        int evict_index = -1;
+        for (int i = 0; i < pending_messages_.size(); ++i) {
+            if (isWarningIcon(pending_messages_.at(i).icon) == incoming_warning) {
+                evict_index = i;
+                break;
+            }
+        }
+        if (evict_index >= 0) {
+            pending_messages_.removeAt(evict_index);
+        } else {
+            pending_messages_.dequeue();
+        }
+    }
+
     pending_messages_.enqueue(msg);
+}
+
+#if defined(Q_OS_LINUX)
+bool SeafileTrayIcon::hasPendingMessageWithSeverity(bool is_warning) const
+{
+    for (int i = 0; i < pending_messages_.size(); ++i) {
+        if (isWarningIcon(pending_messages_.at(i).icon) == is_warning) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void SeafileTrayIcon::sendLinuxNotification(const TrayMessage &msg)
+{
+    bool is_warning = isWarningIcon(msg.icon);
+    LinuxNotificationSlot &slot = is_warning ? warning_notification_ : info_notification_;
+    qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (slot.id != 0 && now - slot.last_shown_msec > kNotificationReuseWindowMSecs) {
+        slot.id = 0;
+        slot.last_shown_msec = 0;
+    }
+
+    quint32 replaces_id = slot.id;
+    QVariantMap hints;
+    QString brand = getBrand();
+    QString icon_name = "seadrive";
+    hints["desktop-entry"] = QVariant("seadrive");
+    QList<QVariant> args = QList<QVariant>() << brand << replaces_id << icon_name
+                                             << msg.title << msg.message
+                                             << QStringList() << hints << qint32(-1);
+    QDBusMessage method = QDBusMessage::createMethodCall(
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify");
+    method.setArguments(args);
+
+    notify_in_flight_ = true;
+    QDBusPendingCall async = QDBusConnection::sessionBus().asyncCall(method);
+    QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(async, this);
+    connect(watcher, &QDBusPendingCallWatcher::finished,
+            this, [this, msg, is_warning, replaces_id](QDBusPendingCallWatcher *call) {
+        QDBusPendingReply<quint32> reply = *call;
+        call->deleteLater();
+        LinuxNotificationSlot &target_slot =
+            is_warning ? warning_notification_ : info_notification_;
+        if (reply.isError()) {
+            target_slot.id = 0;
+            target_slot.last_shown_msec = 0;
+            notify_in_flight_ = false;
+            if (hasPendingMessageWithSeverity(is_warning)) {
+                next_message_msec_ = 0;
+            } else if (replaces_id != 0) {
+                sendLinuxNotification(msg);
+                return;
+            }
+        } else {
+            target_slot.id = reply.value();
+            target_slot.last_shown_msec =
+                (target_slot.id != 0) ? QDateTime::currentMSecsSinceEpoch() : 0;
+            notify_in_flight_ = false;
+        }
+    });
+}
+#endif
+
+void SeafileTrayIcon::onNotificationClosed(uint id, uint reason)
+{
+    Q_UNUSED(reason);
+#if defined(Q_OS_LINUX)
+    if (id == 0) {
+        return;
+    }
+    if (info_notification_.id == id) {
+        info_notification_.id = 0;
+        info_notification_.last_shown_msec = 0;
+    }
+    if (warning_notification_.id == id) {
+        warning_notification_.id = 0;
+        warning_notification_.last_shown_msec = 0;
+    }
+#else
+    Q_UNUSED(id);
 #endif
 }
 
@@ -647,6 +780,12 @@ void SeafileTrayIcon::checkTrayIconMessageQueue()
         return;
     }
 
+#if defined(Q_OS_LINUX)
+    if (notify_in_flight_) {
+        return;
+    }
+#endif
+
     qint64 now = QDateTime::currentMSecsSinceEpoch();
     if (now < next_message_msec_) {
         return;
@@ -666,6 +805,8 @@ void SeafileTrayIcon::checkTrayIconMessageQueue()
     } else {
         QSystemTrayIcon::showMessage(msg.title, msg.message, msg.icon, 0);
     }
+#elif defined(Q_OS_LINUX)
+    sendLinuxNotification(msg);
 #else
     QSystemTrayIcon::showMessage(msg.title, msg.message, msg.icon, kMessageDisplayTimeMSecs);
 #endif
